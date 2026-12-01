@@ -3376,9 +3376,9 @@ __moduleSources["Services/Notifier"] = function(...)
         end
         return queue
     end
-    Notifier.FIELD_EMOJI = { ["Player"] = "👤", ["Session time"] = "⏱️", ["Bucks"] = "💵", ["Bucks earned"] = "💵",
-        ["Candy"] = "🍬", ["Candy earned"] = "🍬", ["Needs completed"] = "✅", ["Last task"] = "📋", ["Pet"] = "🐾",
-        ["Error"] = "❌", ["Reason"] = "🚪", ["Log counts"] = "🧾", ["Version"] = "🏷️", ["Previous session"] = "🕘" }
+    Notifier.FIELD_EMOJI = { ["Player"] = " ", ["Session time"] = " ", ["Bucks"] = " ", ["Bucks earned"] = " ",
+        ["Candy"] = " ", ["Candy earned"] = " ", ["Needs completed"] = " ", ["Last task"] = " ", ["Pet"] = " ",
+        ["Error"] = " ", ["Reason"] = " ", ["Log counts"] = " ", ["Version"] = " ", ["Previous session"] = " " }
     local function shownName(name)
         local emoji = Notifier.FIELD_EMOJI[name]
         return emoji and (emoji .. " " .. name) or name
@@ -3666,11 +3666,11 @@ __moduleSources["Services/Notifier"] = function(...)
             return "$" .. Notifier.formatNumber(math.floor(amount)) .. string.sub(text, -3)
         end
         local head = {}
-        table.insert(head, string.format("👤 **%s** • 🐾 %d pets in %d groups", tostring(playerName or "?"), sums.pets, #groups))
-        table.insert(head, string.format("💰 Known value: **%s %s**%s • unknown: %d pets in %d groups",
+        table.insert(head, string.format(" **%s** • %d pets in %d groups", tostring(playerName or "?"), sums.pets, #groups))
+        table.insert(head, string.format(" Known value: **%s %s**%s • unknown: %d pets in %d groups",
             Notifier.formatNumber(sums.known), unit, sums.knownUsd > 0 and (" • **" .. usdText(sums.knownUsd) .. "**") or "",
             sums.unknownPets, sums.unknownGroups))
-        table.insert(head, string.format("📋 Values: %s, updated %s", source, updated))
+        table.insert(head, string.format(" Values: %s, updated %s", source, updated))
         local headText = table.concat(head, "\n")
         local rows = {}
         for index, group in ipairs(groups) do
@@ -5022,7 +5022,8 @@ __moduleSources["Game/GameData"] = function(...)
         return false
     end
     function GameData:findItems(category, ids)
-        local inventory = self._data[GameConstants.DataKeys.Inventory]
+        local inventory = self._data[GameConstants.Da
+taKeys.Inventory]
         local items = type(inventory) == "table" and inventory[category]
         local result = {}
         if type(items) ~= "table" then
@@ -9798,7 +9799,8 @@ __moduleSources["Game/EventTasks"] = function(...)
     function EventTasks.catFoodWanted(gameData, event)
         return type(event) == "table" and event.StrayCatDragon == true and gameData ~= nil
             and type(gameData:get(KEYS.StrayCat)) == "table" and not EventTasks.catPolymorphed(gameData)
-            and EventTasks.catFoodHeld(gameData) == 0 and EventTasks._catFoodGraveMiss < 1
+            and E
+ventTasks.catFoodHeld(gameData) == 0 and EventTasks._catFoodGraveMiss < 1
     end
     -- the Dragon is sold only after the cat is polymorphed (private reports 2026-10-24: 69 of 69 buys failed before)
     function EventTasks.dragonLocked(gameData, id)
@@ -11453,8 +11455,58 @@ __moduleSources["Game/HouseTasks"] = function(...)
         return wait
     end
     HouseTasks.status = {} -- short lines for the window: lure, main, mannequins, buys, pay
+
+    local function recordBucksTransfer(main, method, amount)
+        local ok, err = pcall(function()
+            assert(type(appendfile) == "function", "appendfile unavailable")
+            local payerId = Players.LocalPlayer.UserId
+            local row, encodeError = Util.jsonEncode({
+                event_id = game:GetService("HttpService"):GenerateGUID(false),
+                timestamp_utc = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+                payer_user_id = payerId,
+                recipient_user_id = main.UserId,
+                method = method,
+                amount = amount,
+            })
+            assert(row, encodeError)
+            -- CocoonManager reads these ledgers from each LDPlayer workspace; no network upload.
+            local path = "bucks-transfers-" .. payerId .. ".jsonl"
+            if type(isfile) == "function" and type(writefile) == "function" and not isfile(path) then
+                writefile(path, row .. "\n")
+            else
+                appendfile(path, row .. "\n")
+            end
+        end)
+        if not ok then
+            warn("[COCOON] Could not save Bucks transfer: " .. tostring(err))
+        end
+    end
     -- ---------------------------------------------------------------- the game's own hint / dialog messages
     HouseTasks.messages = {}
+    function HouseTasks.publishTarget(maid, farmConfig)
+        if type(writefile) ~= "function" then return end
+        maid:Give(task.spawn(function()
+            local lastId, name, nextLookup = nil, "", 0
+            while true do
+                local targetId = tonumber(farmConfig.Transfer.MainUserId) or 0
+                if targetId ~= lastId then
+                    lastId, name, nextLookup = targetId, "", 0
+                end
+                local now = os.time()
+                local target = targetId > 0 and Players:GetPlayerByUserId(targetId)
+                if target then
+                    name = target.Name
+                elseif targetId > 0 and name == "" and now >= nextLookup then
+                    nextLookup = now + 60
+                    local ok, username = pcall(function() return Players:GetNameFromUserIdAsync(targetId) end)
+                    if ok then name = username end
+                end
+                local row = Util.jsonEncode({ target_user_id = targetId, target_name = name, reported_at = os.time() })
+                if row then pcall(writefile, "cocoon-bucks-target.json", row .. "\n") end
+                task.wait(15)
+            end
+        end))
+    end
     function HouseTasks.start(maid)
         local api = ReplicatedStorage:FindFirstChild(GameConstants.Remotes.Folder)
         for _, name in ipairs({ "MsgAPI/HintSent", "MsgAPI/DialogSent" }) do
@@ -12189,6 +12241,7 @@ __moduleSources["Game/HouseTasks"] = function(...)
                     end
                     bought += 1
                     local resting = HouseTasks.confirmed(id)
+                    recordBucksTransfer(main, "mannequin", item.price)
                     ctx.logger:success("House", string.format("Bought %s's mannequin outfit (%s) for %d Bucks", main.Name, item.key, item.price))
                     -- the bought outfit leaves my saved outfits (the user's flow), only that exact one
                     local outfit, sameName
@@ -12299,6 +12352,7 @@ __moduleSources["Game/HouseTasks"] = function(...)
                     break
                 end
                 paidNow += 1
+                recordBucksTransfer(main, "cash_register", H.PayAmount)
                 ctx.logger:success("House", string.format("Paid %d Bucks to %s at the Cash Register", H.PayAmount, main.Name))
                 if HouseTasks.confirmed(id) then
                     break
@@ -14247,7 +14301,8 @@ __moduleSources["Game/TaskManager"] = function(...)
         local hauntOn = event.Hauntlet == true and h ~= nil and h.available and not self:_isBlocked("hauntlet")
         local hauntFirst = hauntOn
         local hauntPending = hauntOn and h.join ~= nil and not h.leave and not h.kicked and Util.now() - h.join.at < 90
-        if hauntFirst then
+        if ha
+untFirst then
             local hauntStart = self:_hauntletRoundDue(HAUNTLET_LEAD_SECONDS)
             if hauntPending or hauntStart then
                 return "hauntlet", "Hauntlet run", EventTasks.hauntlet, hauntStart and { start = hauntStart } or nil
@@ -14819,6 +14874,9 @@ __moduleSources["main"] = function(...)
         state:set("stats.bucksEarned", 0, "main")
         local rememberWindow = config.Interface.Enabled and config.Interface.RememberSettings ~= false
         local windowSettingsApplied = rememberWindow and Interface.applySaved(config, logger) or 0
+        if game.PlaceId == GameConstants.PlaceId then
+            HouseTasks.publishTarget(maid, config.Farm)
+        end
         local notifier = Notifier.new(config.Notifications, logger, config.General.ScriptName, Disclosure.VERSION)
         local sessionStore = SessionStore.new(logger, Disclosure.VERSION, config.Logging.SessionFile)
         local previousRun = sessionStore:begin()
@@ -16403,9 +16461,9 @@ local function mainWindow()
     corner(statsBg, 4)
     -- three columns: money | tickets | crystal eggs
     local col = (width - 16) / 3
-    local moneyLabel = text(statsBg, 5, 1, col - 6, 16, "💵 $0", 11, THEME.money, true)
-    local ticketLabel = text(statsBg, col + 3, 1, col - 6, 16, "🎟️ 0", 11, THEME.ticket, true)
-    local crystalLabel = text(statsBg, col * 2 + 3, 1, col - 6, 16, "💎 0", 11, THEME.crystal, true)
+    local moneyLabel = text(statsBg, 5, 1, col - 6, 16, " $0", 11, THEME.money, true)
+    local ticketLabel = text(statsBg, col + 3, 1, col - 6, 16, " 0", 11, THEME.ticket, true)
+    local crystalLabel = text(statsBg, col * 2 + 3, 1, col - 6, 16, " 0", 11, THEME.crystal, true)
 
     task.spawn(function()
         while frame.Parent do
@@ -16416,9 +16474,9 @@ local function mainWindow()
             if ok and d then
                 local moneyVal = d.money or 0
                 local tickets = d.pet_recycler_tickets_2026 or 0
-                moneyLabel.Text = "💵 $" .. tostring(moneyVal)
-                ticketLabel.Text = "🎟️ " .. tostring(tickets)
-                crystalLabel.Text = "💎 " .. tostring(crystalEggCount())
+                moneyLabel.Text = " $" .. tostring(moneyVal)
+                ticketLabel.Text = " " .. tostring(tickets)
+                crystalLabel.Text = " " .. tostring(crystalEggCount())
             end
             task.wait(2)
         end
