@@ -1,4 +1,4 @@
-ait(10)
+wait(10)
 -- Load Rayfield UI Library
 local Rayfield = loadstring(game:HttpGet('https://sirius.menu/rayfield'))()
 
