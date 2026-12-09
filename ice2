@@ -198,6 +198,56 @@ local function getCurrentGingerbread()
     return gingerbread
 end
 
+-- Function to get all GingerbreadMan targets in workspace
+local function getGingerbreadMen()
+    local targets = {}
+    for _, child in ipairs(workspace:GetChildren()) do
+        local visual = child:FindFirstChild("Visual")
+        if visual then
+            local gm = visual:FindFirstChild("GingerbreadMan")
+            if gm then
+                table.insert(targets, gm)
+            end
+        end
+    end
+    print("[Gingerbread Farm] Found " .. #targets .. " GingerbreadMan targets")
+    return targets
+end
+
+-- Function to resolve a target's CFrame (works for Model, Part, or anything containing parts)
+local function getTargetCFrame(target)
+    if target:IsA("Model") then
+        return target:GetPivot()
+    elseif target:IsA("BasePart") then
+        return target.CFrame
+    elseif target:IsA("Folder") then
+        local part = target:FindFirstChildWhichIsA("BasePart", true)
+        if part then
+            return part.CFrame
+        end
+    end
+    return nil
+end
+
+-- Function to teleport to a GingerbreadMan
+local function teleportTo(target)
+    local Players = game:GetService("Players")
+    local character = Players.LocalPlayer.Character
+    if not character then
+        warn("[Gingerbread Farm] No character, cannot teleport")
+        return false
+    end
+
+    local cf = getTargetCFrame(target)
+    if not cf then
+        warn("[Gingerbread Farm] Target has no position: " .. target:GetFullName())
+        return false
+    end
+
+    character:PivotTo(cf * CFrame.new(0, 3, 0))
+    return true
+end
+
 -- Function to call a single gingerbread ID (exact SimpleSpy call shape)
 local function callGingerbreadId(gingerbreadId)
     local args = {
@@ -220,10 +270,17 @@ local function collectPile()
     return true
 end
 
--- Main function to run the cycle
+-- Main function to run the cycle: teleport to each GingerbreadMan, fire its ID, collect at the end
 local function runCycle()
-    -- Call all gingerbread IDs with 0.1 second delay
+    local targets = getGingerbreadMen()
+
+    -- Call all gingerbread IDs, teleporting to the matching GingerbreadMan first
     for i, gingerbreadId in ipairs(gingerbreadIds) do
+        local target = targets[i]
+        if target then
+            teleportTo(target)
+            task.wait(0.2)
+        end
         callGingerbreadId(gingerbreadId)
         task.wait(0.1)
     end
