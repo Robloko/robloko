@@ -39,17 +39,26 @@ local function getCurrentGingerbread()
     return gingerbread
 end
 
--- Function to get all GingerbreadMan targets in workspace
+-- Function to get all GingerbreadMan targets in workspace (recursive, catches nested ones)
 local function getGingerbreadMen()
     local targets = {}
     for _, child in ipairs(workspace:GetChildren()) do
-        local visual = child:FindFirstChild("Visual")
+        local visual = child:FindFirstChild("Visual", true)
         if visual then
-            local gm = visual:FindFirstChild("GingerbreadMan")
-            if gm then
-                table.insert(targets, gm)
+            for _, gm in ipairs(visual:GetDescendants()) do
+                if gm.Name == "GingerbreadMan" then
+                    table.insert(targets, gm)
+                end
+            end
+        else
+            local gmTop = child:FindFirstChild("GingerbreadMan", true)
+            if gmTop then
+                table.insert(targets, gmTop)
             end
         end
+    end
+    if foundLabel then
+        foundLabel:Set("🧍 GingerbreadMen found: " .. #targets)
     end
     print("[Gingerbread Farm] Found " .. #targets .. " GingerbreadMan targets")
     return targets
@@ -191,6 +200,7 @@ end
 
 -- Controls (forward-declared so runCycle can read the toggle state)
 local isRunning = false
+local foundLabel
 
 -- Function to collect the pile reward (exact SimpleSpy call shape)
 local function collectPile()
@@ -202,19 +212,46 @@ local function collectPile()
     return true
 end
 
--- Main function to run the cycle: wait for detection, teleport to each GingerbreadMan, then to SpeedyThePenguin, then collect
+-- Main function to run the cycle: wait for detection, teleport to every GingerbreadMan, then to SpeedyThePenguin, then collect
 local function runCycle()
     -- Wait until GingerbreadMen are detected, then start teleporting right away
     local targets = waitForGingerbreadMen(120)
 
-    for i, target in ipairs(targets) do
-        if not isRunning then break end
-        teleportTo(target)
-        task.wait(0.3)
-    end
-
     if #targets == 0 then
         return false
+    end
+
+    -- Teleport to every detected GingerbreadMan, re-scanning for newly spawned ones
+    local visited = {}
+    while isRunning do
+        local pending = {}
+        for _, target in ipairs(targets) do
+            if not visited[target] then
+                table.insert(pending, target)
+            end
+        end
+
+        if #pending == 0 then
+            targets = getGingerbreadMen()
+            local fresh = {}
+            for _, target in ipairs(targets) do
+                if not visited[target] then
+                    table.insert(fresh, target)
+                end
+            end
+            if #fresh == 0 then
+                break
+            end
+            targets = fresh
+        end
+
+        for _, target in ipairs(pending) do
+            if not isRunning then break end
+            visited[target] = true
+            teleportTo(target)
+            task.wait(0.3)
+        end
+        targets = getGingerbreadMen()
     end
 
     if teleportToSpeedy() then
@@ -256,6 +293,7 @@ end
 
 -- Winter Events Tab
 gingerbreadLabel = WinterTab:CreateLabel("🍪 Current Gingerbread: " .. getCurrentGingerbread())
+foundLabel = WinterTab:CreateLabel("🧍 GingerbreadMen found: 0")
 
 -- Auto Farm Gingerbread Toggle
 local GingerbreadToggle = WinterTab:CreateToggle({
