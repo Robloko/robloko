@@ -55,6 +55,22 @@ local function getGingerbreadMen()
     return targets
 end
 
+-- Function to wait until GingerbreadMen are detected, then return them immediately
+local function waitForGingerbreadMen(timeout)
+    local deadline = timeout or 120
+    local waited = 0
+    while waited < deadline do
+        local targets = getGingerbreadMen()
+        if #targets > 0 then
+            return targets
+        end
+        task.wait(0.5)
+        waited = waited + 0.5
+    end
+    warn("[Gingerbread Farm] No GingerbreadMan detected within " .. deadline .. "s")
+    return {}
+end
+
 -- Function to resolve a target's CFrame (works for Model, Part, or anything containing parts)
 local function getTargetCFrame(target)
     if target:IsA("Model") then
@@ -173,6 +189,9 @@ local function teleportToSpeedy()
     return true
 end
 
+-- Controls (forward-declared so runCycle can read the toggle state)
+local isRunning = false
+
 -- Function to collect the pile reward (exact SimpleSpy call shape)
 local function collectPile()
     local args = {
@@ -183,13 +202,19 @@ local function collectPile()
     return true
 end
 
--- Main function to run the cycle: teleport to each GingerbreadMan, then to SpeedyThePenguin, then collect
+-- Main function to run the cycle: wait for detection, teleport to each GingerbreadMan, then to SpeedyThePenguin, then collect
 local function runCycle()
-    local targets = getGingerbreadMen()
+    -- Wait until GingerbreadMen are detected, then start teleporting right away
+    local targets = waitForGingerbreadMen(120)
 
     for i, target in ipairs(targets) do
+        if not isRunning then break end
         teleportTo(target)
         task.wait(0.3)
+    end
+
+    if #targets == 0 then
+        return false
     end
 
     if teleportToSpeedy() then
@@ -218,7 +243,6 @@ local Window = Rayfield:CreateWindow({
 local WinterTab = Window:CreateTab("Winter Events", 4483362458) -- Snowflake icon
 
 -- Variables for controls
-local isRunning = false
 local gingerbreadLabel
 
 -- Function to update gingerbread label
