@@ -1,0 +1,297 @@
+-- Winter2026 Gingerbread Farm (teleport-only, no remote ID calls)
+
+-- Load Rayfield UI Library
+local Rayfield = loadstring(game:HttpGet('https://sirius.menu/rayfield'))()
+
+-- Function to get current gingerbread_2026 value
+local function getCurrentGingerbread()
+    local ReplicatedStorage = game:GetService("ReplicatedStorage")
+    local Players = game:GetService("Players")
+    local player = Players.LocalPlayer
+
+    local success, clientData = pcall(require, ReplicatedStorage.ClientModules.Core.ClientData)
+    if not success then
+        return 0
+    end
+
+    local success2, allData = pcall(clientData.get_data, clientData)
+    if not success2 or not allData[player.Name] then
+        return 0
+    end
+
+    local playerData = allData[player.Name]
+    local gingerbread = 0
+
+    if playerData.gingerbread_2026 then
+        gingerbread = playerData.gingerbread_2026
+    elseif playerData.inventory and playerData.inventory.currency then
+        gingerbread = playerData.inventory.currency.gingerbread_2026 or 0
+    else
+        for key, value in pairs(playerData) do
+            if type(key) == "string" and string.find(key:lower(), "gingerbread") then
+                if key == "gingerbread_2026" then
+                    gingerbread = value
+                end
+            end
+        end
+    end
+
+    return gingerbread
+end
+
+-- Function to get all GingerbreadMan targets in workspace
+local function getGingerbreadMen()
+    local targets = {}
+    for _, child in ipairs(workspace:GetChildren()) do
+        local visual = child:FindFirstChild("Visual")
+        if visual then
+            local gm = visual:FindFirstChild("GingerbreadMan")
+            if gm then
+                table.insert(targets, gm)
+            end
+        end
+    end
+    print("[Gingerbread Farm] Found " .. #targets .. " GingerbreadMan targets")
+    return targets
+end
+
+-- Function to resolve a target's CFrame (works for Model, Part, or anything containing parts)
+local function getTargetCFrame(target)
+    if target:IsA("Model") then
+        return target:GetPivot()
+    elseif target:IsA("BasePart") then
+        return target.CFrame
+    elseif target:IsA("Folder") then
+        local part = target:FindFirstChildWhichIsA("BasePart", true)
+        if part then
+            return part.CFrame
+        end
+    end
+    return nil
+end
+
+-- Function to make sure the character is free to move (exits seats/skates, fixes stuck teleports on later cycles)
+local function unseatCharacter()
+    local Players = game:GetService("Players")
+    local character = Players.LocalPlayer.Character
+    if not character then
+        return
+    end
+
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    if humanoid then
+        if humanoid.Sit then
+            humanoid.Sit = false
+        end
+        humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+        humanoid.Jump = true
+    end
+end
+
+-- Function to teleport the character to a target CFrame (PivotTo with CFrame fallback)
+local function teleportToCFrame(cf)
+    local Players = game:GetService("Players")
+    local character = Players.LocalPlayer.Character
+    if not character then
+        warn("[Gingerbread Farm] No character, cannot teleport")
+        return false
+    end
+
+    local hrp = character:FindFirstChild("HumanoidRootPart")
+
+    local ok = pcall(function()
+        character:PivotTo(cf)
+    end)
+    if not ok and hrp then
+        hrp.CFrame = cf
+    end
+
+    task.wait(0.05)
+    local current = getTargetCFrame(character)
+    if current and (current.Position - cf.Position).Magnitude > 25 then
+        if hrp then
+            hrp.CFrame = cf
+        end
+    end
+    return true
+end
+
+-- Function to teleport to a GingerbreadMan
+local function teleportTo(target)
+    local cf = getTargetCFrame(target)
+    if not cf then
+        warn("[Gingerbread Farm] Target has no position: " .. target:GetFullName())
+        return false
+    end
+
+    unseatCharacter()
+    task.wait(0.1)
+    return teleportToCFrame(cf * CFrame.new(0, 3, 0))
+end
+
+-- Function to get SpeedyThePenguin
+local function getSpeedyThePenguin()
+    local houseInteriors = workspace:FindFirstChild("HouseInteriors")
+    if not houseInteriors then
+        return nil
+    end
+    local furniture = houseInteriors:FindFirstChild("furniture")
+    if not furniture then
+        return nil
+    end
+    local f22 = furniture:FindFirstChild("nil/nil/MainMap!Winter26/false/f-22")
+    if not f22 then
+        return nil
+    end
+    return f22:FindFirstChild("SpeedyThePenguin")
+end
+
+-- Function to teleport to SpeedyThePenguin (with wait, since interiors can load late)
+local function teleportToSpeedy()
+    local penguin = getSpeedyThePenguin()
+    local waited = 0
+    while not penguin and waited < 10 do
+        task.wait(0.5)
+        waited = waited + 0.5
+        penguin = getSpeedyThePenguin()
+    end
+
+    if not penguin then
+        warn("[Gingerbread Farm] SpeedyThePenguin not found")
+        return false
+    end
+
+    local cf = getTargetCFrame(penguin)
+    if not cf then
+        warn("[Gingerbread Farm] SpeedyThePenguin has no position")
+        return false
+    end
+
+    unseatCharacter()
+    task.wait(0.1)
+    teleportToCFrame(cf * CFrame.new(0, 3, 0))
+    return true
+end
+
+-- Function to collect the pile reward (exact SimpleSpy call shape)
+local function collectPile()
+    local args = {
+        [1] = "winter_2026_ice_skating_pile"
+    }
+
+    game:GetService("ReplicatedStorage").adoptme_new_net:FindFirstChild("CurrencyPiles/Claim"):InvokeServer(unpack(args))
+    return true
+end
+
+-- Main function to run the cycle: teleport to each GingerbreadMan, then to SpeedyThePenguin, then collect
+local function runCycle()
+    local targets = getGingerbreadMen()
+
+    for i, target in ipairs(targets) do
+        teleportTo(target)
+        task.wait(0.3)
+    end
+
+    if teleportToSpeedy() then
+        task.wait(0.5)
+    end
+
+    -- Collect at the end
+    if collectPile() then
+        return true
+    end
+    return false
+end
+
+-- Create the window with COCOON title
+local Window = Rayfield:CreateWindow({
+   Name = "COCOON",
+   LoadingTitle = "Winter 2026 Gingerbread Farm",
+   LoadingSubtitle = "Auto Farming Script",
+   ConfigurationSaving = {
+      Enabled = false,
+   },
+   KeySystem = false,
+})
+
+-- Create tab
+local WinterTab = Window:CreateTab("Winter Events", 4483362458) -- Snowflake icon
+
+-- Variables for controls
+local isRunning = false
+local gingerbreadLabel
+
+-- Function to update gingerbread label
+local function updateGingerbreadLabel()
+    local currentGingerbread = getCurrentGingerbread()
+
+    if gingerbreadLabel then
+        gingerbreadLabel:Set("🍪 Current Gingerbread: " .. currentGingerbread)
+    end
+end
+
+-- Winter Events Tab
+gingerbreadLabel = WinterTab:CreateLabel("🍪 Current Gingerbread: " .. getCurrentGingerbread())
+
+-- Auto Farm Gingerbread Toggle
+local GingerbreadToggle = WinterTab:CreateToggle({
+    Name = "🍪 Auto Farm Gingerbread",
+    CurrentValue = false,
+    Flag = "FarmToggle",
+    Callback = function(Value)
+        if Value then
+            isRunning = true
+
+            -- Update label immediately
+            updateGingerbreadLabel()
+
+            task.spawn(function()
+                while isRunning do
+                    -- Run one cycle
+                    if runCycle() then
+                        -- Wait a moment for data to update
+                        task.wait(2)
+
+                        -- Update gingerbread count
+                        updateGingerbreadLabel()
+
+                        -- Wait 10 minutes before next cycle (600 seconds)
+                        local waitTime = 600
+                        for i = waitTime, 1, -1 do
+                            if not isRunning then break end
+                            task.wait(1)
+                        end
+                    else
+                        -- If collection failed, wait 30 seconds and try again
+                        task.wait(30)
+                    end
+                end
+            end)
+        else
+            isRunning = false
+        end
+    end,
+})
+
+-- AUTO-START: Turn on the toggle immediately after creating it
+GingerbreadToggle:Set(true)
+
+-- Auto-update gingerbread label every 10 seconds
+task.spawn(function()
+    while true do
+        updateGingerbreadLabel()
+        task.wait(10)
+    end
+end)
+
+-- Delayed notification to confirm auto-start
+task.wait(3)
+Rayfield:Notify({
+    Title = "Auto Farm Started",
+    Content = "Gingerbread farming is now running automatically!",
+    Duration = 5,
+    Image = 4483362458
+})
+
+-- Initialize
+print("COCOON Winter2026 Gingerbread Farm Loaded!")
