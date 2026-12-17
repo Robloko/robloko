@@ -5185,6 +5185,28 @@ function Crowd:tick()
 end
 
 ------------------------------------------------------------------------------------------------
+-- PAW_AR15GUI FARM PET: ONE pet, and the pet you already have out is the one farmed, whatever its
+-- age (paw skipped Full Grown pets, so with grown pets the farm had "no pet" and did no needs).
+-- No pet out: paw's own pick, else the youngest pet you own. Eggs while HATCH / BUY EGGS is on.
+------------------------------------------------------------------------------------------------
+function Farm:count() return 1 end
+local pawPickFor = Farm.pickFor
+function Farm:pickFor(i, blockedSet)
+    if not Eggs:hatching() then
+        for _, eu in ipairs(equippedPets()) do
+            local ep = petByUnique(eu)
+            if ep and not blockedSet[eu] and not ep.egg and not ep.temp then return ep end
+        end
+    end
+    local p = pawPickFor(self, i, blockedSet)
+    if p then return p end
+    local best
+    for _, q in ipairs(allPets()) do
+        if not blockedSet[q.unique] and not q.egg and not q.temp and (not best or q.age < best.age) then best = q end
+    end
+    return best
+end
+------------------------------------------------------------------------------------------------
 -- RECYCLE (AR15's Pet Recycler on paw's helpers): the listed kinds — and NEON ant / mouse —
 -- go into the Nursery's Pet Recycler once RECYCLE_MIN_PETS are there, then tickets are
 -- collected. Never a farm pet, an equipped pet, a pen pet, a locked pet or a mega.
@@ -5496,6 +5518,7 @@ end
 -- on at load: FARM, BABY NEEDS, PET PEN, RECYCLE; anti-AFK and popup clearing always on (no buttons)
 C.PetFarm, C.BabyFarm, C.AutoPen, C.Recycle = true, true, true, true
 C.AntiAFK, C.NoPopups = true, true
+C.PetCount, C.WhenGrown = "1 pet", "Keep farming it (bucks)"   -- one pet, any age (see FARM PET)
 
 _G.__PawifyPetFarm = {
     C=C, S=S, G=G, Farm=Farm, Shop=Shop, Eggs=Eggs, Floor=Floor,
