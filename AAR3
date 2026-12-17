@@ -2170,35 +2170,97 @@ end
 -- prefer (optional set of needs): an option doable right where we are wins — at the campsite
 -- "camping" or "sleepy" (the bags), in the school "school" / a bed… (asked 2026-10-11: two
 -- tasks at once); otherwise the easiest by RANK.
-local function doMystery(subject, prefer)
-    if not ensureOut(subject.unique) then return false end
-    local w = wrapperOf(subject.unique)
-    -- game code that loads modules on first use: at the game's identity (G.asGame), or on
-    -- some executors it fails at once and mystery was "couldn't clear it" every minute
-    local okL, list = G.asGame(G.AC.get_ailments_for_pet, w)
-    local m = okL and type(list) == "table" and list.mystery
-    if not m then return not hasNeed(subject, "mystery") end
-    local action = m.action
-    if not action then
-        local okA, a = G.asGame(G.ADB.mystery.create_action, m)
-        action = okA and a or nil
+-- PAW_AR15GUI: the game's server drops mystery picks that come in fast, and the card reader
+-- (paw: action:_get_ailment_slots) can fail on some executors -> mystery stayed forever. Now:
+-- 1) read the 3 cards (paw's way) and send ONE pick on the best card, after a 3 s quiet gap,
+--    twice at most; 2) if the cards can't be read or the pick isn't taken, AR15's fallback:
+--    every kind of the pet's mystery pool (easiest first), on cards 1-3, one call every 2.5 s,
+--    until the mystery is gone (about 80 s at most).
+local lastMysterySend = 0
+local function mysteryQuiet()
+    local wait = 3 - (os.clock() - lastMysterySend)
+    if wait > 0 then task.wait(wait) end
+end
+local function mysteryGone(subject, secs)
+    local t = 0
+    while t < (secs or 0) do
+        if not hasNeed(subject, "mystery") then return true end
+        t += task.wait(0.25)
     end
-    if not action then return false end
-    local okS, slots = G.asGame(function() return action:_get_ailment_slots(w) end)
-    if not okS or type(slots) ~= "table" then return false end
-    local bestI, bestR
-    for i, kind in pairs(slots) do
-        if not UNSUPPORTED[kind] and not table.find(C.Skip, kind) then
-            local r = (RANK[kind] or 500) - ((prefer and prefer[kind]) and 1000 or 0)
+    return not hasNeed(subject, "mystery")
+end
+local function mysteryPool(subject)
+    local raw = (needTable(subject) or {}).mystery
+    local comp = type(raw) == "table" and type(raw.components) == "table" and raw.components.mystery
+    local pool = {}
+    for kind in pairs(type(comp) == "table" and type(comp.components) == "table" and comp.components or {}) do
+        pool[#pool + 1] = tostring(kind)
+    end
+    return pool
+end
+local function doMystery(subject, prefer)
+    if not hasNeed(subject, "mystery") then return true end
+    if not ensureOut(subject.unique) then return false end
+    local function rank(kind)
+        local r = (RANK[kind] or 500) - ((prefer and prefer[kind]) and 1000 or 0)
+        if UNSUPPORTED[kind] or table.find(C.Skip, kind) or kind == "mystery" then r += 2000 end
+        return r
+    end
+    -- 1) the 3 cards
+    local w = wrapperOf(subject.unique)
+    local slots, key = nil, "mystery"
+    pcall(function()
+        local okL, list = G.asGame(G.AC.get_ailments_for_pet, w)
+        local m = okL and type(list) == "table" and list.mystery
+        if not m then return end
+        local action = m.action
+        if not action then
+            local okA, a = G.asGame(G.ADB.mystery.create_action, m)
+            action = okA and a or nil
+        end
+        if not action then return end
+        local okS, s = G.asGame(function() return action:_get_ailment_slots(w) end)
+        if okS and type(s) == "table" and next(s) then slots = s end
+        key = (action.options and action.options.ailment_key) or m.ailment_key or "mystery"
+    end)
+    if slots then
+        local bestI, bestR
+        for i, kind in pairs(slots) do
+            local r = rank(kind)
             if not bestR or r < bestR then bestI, bestR = i, r end
         end
+        for _ = 1, 2 do
+            mysteryQuiet()
+            lastMysterySend = os.clock()
+            fire("AilmentsAPI/ChooseMysteryAilment", subject.unique, key, bestI, slots[bestI])
+            if mysteryGone(subject, 5) then
+                log("mystery -> " .. tostring(slots[bestI]))
+                return true
+            end
+        end
+        log("mystery: card " .. tostring(bestI) .. " (" .. tostring(slots[bestI]) .. ") not taken - trying every kind")
+    else
+        log("mystery: couldn't read the cards - trying every kind")
     end
-    bestI = bestI or next(slots)     -- all three unworkable: still pick, so the slot moves on
-    if not bestI then return false end
-    local key = (action.options and action.options.ailment_key) or m.ailment_key or "mystery"
-    fire("AilmentsAPI/ChooseMysteryAilment", subject.unique, key, bestI, slots[bestI])
-    log("mystery -> " .. tostring(slots[bestI]))
-    task.wait(1.2)
+    -- 2) every kind of the pool, on each card, slowly
+    local kinds = mysteryPool(subject)
+    if #kinds == 0 then kinds = table.clone(ORDER) end
+    table.sort(kinds, function(a, b) return rank(a) < rank(b) end)
+    local deadline = os.clock() + 80
+    mysteryQuiet()
+    while os.clock() < deadline do
+        for _, kind in ipairs(kinds) do
+            if kind ~= "mystery" then
+                for slot = 1, 3 do
+                    if not hasNeed(subject, "mystery") then log("mystery -> " .. kind) return true end
+                    if os.clock() >= deadline then return false end
+                    lastMysterySend = os.clock()
+                    fire("AilmentsAPI/ChooseMysteryAilment", subject.unique, "mystery", slot, kind)
+                    if mysteryGone(subject, 2.5) then log("mystery -> " .. kind .. " (card " .. slot .. ")") return true end
+                end
+            end
+        end
+    end
     return not hasNeed(subject, "mystery")
 end
 
@@ -5104,6 +5166,75 @@ function Crowd:tick()
 end
 
 ------------------------------------------------------------------------------------------------
+-- RECYCLE (AR15's Pet Recycler on paw's helpers): the listed kinds — and NEON ant / mouse —
+-- go into the Nursery's Pet Recycler once RECYCLE_MIN_PETS are there, then tickets are
+-- collected. Never a farm pet, an equipped pet, a pen pet, a locked pet or a mega.
+------------------------------------------------------------------------------------------------
+local TARGET_PETS_FOR_RECYCLE = {
+    "basic_egg_2022_camel", "basic_egg_2022_robot", "basic_egg_2022_corgi",
+    "basic_egg_2022_poodle", "basic_egg_2022_donkey", "basic_egg_2022_zebra",
+    "basic_egg_2022_orangutan", "basic_egg_2022_parakeet", "basic_egg_2022_swordfish",
+    "fairytale_egg_2026_miss_muffet", "fairytale_egg_2026_princess_mare", "beach_2024_mahi_mahi",
+    "fairytale_egg_2026_thumbellina_caterpillar", "fairytale_egg_2026_budgie_witch", "camping_2025_muskrat",
+    "fairytale_egg_2026_crimson_cape", "dailies_2025_shih_tzu", "winter_2026_clockwork_mouse",
+    "fajrytale_egg_2026_granny_wolf", "cat_cafe_2026_pain_au_chat", "winter_2026_teddy_bear_friend",
+    "fairytale_egg_2026_clumpty", "sky_ux_2023_grinmoire", "winter_2026_arctic_lemming",
+}
+local TARGET_NEON_PETS_FOR_RECYCLE = { "basic_egg_2022_ant", "basic_egg_2022_mouse" }  -- only when NEON
+local RECYCLE_MIN_PETS = 4
+local RECYCLER_FURNITURE = "f-3"          -- the Nursery's Pet Recycler (AR15's id)
+
+local Recycle = { at = 0 }
+local recycleKinds, recycleNeonKinds = {}, {}
+for _, k in ipairs(TARGET_PETS_FOR_RECYCLE) do recycleKinds[k] = true end
+for _, k in ipairs(TARGET_NEON_PETS_FOR_RECYCLE) do recycleNeonKinds[k] = true end
+
+function Recycle:candidates()
+    local keep = {}
+    for _, u in ipairs(equippedPets()) do keep[u] = true end
+    for _, u in ipairs(Farm:uniques()) do keep[u] = true end
+    local d = me()
+    local pen = d and d.idle_progression_manager and d.idle_progression_manager.active_pets
+    for u in pairs(pen or {}) do keep[u] = true end
+    local out = {}
+    for _, p in ipairs(allPets()) do
+        local id = string.lower(tostring(p.id))
+        if not keep[p.unique] and not p.mega and not isLocked(p.item)
+           and (recycleKinds[id] or (p.neon and recycleNeonKinds[id])) then
+            out[#out + 1] = p
+        end
+    end
+    return out
+end
+
+function Recycle:collectTickets()
+    local ok = invoke("PetRecyclerAPI/TicketsCollected")
+    return ok
+end
+
+function Recycle:tick()
+    if not C.Recycle or os.clock() - self.at < 30 then return end
+    self.at = os.clock()
+    local pets = self:candidates()
+    if #pets < RECYCLE_MIN_PETS then
+        setStatus(("Recycle: %d/%d pets to recycle"):format(#pets, RECYCLE_MIN_PETS))
+        return
+    end
+    if not goTo("Nursery") then log("recycle: couldn't reach the Nursery") return end
+    fire("AchievementsAPI/CompleteAchievement", "visit_the_pet_releaser")
+    task.wait(0.5)
+    fire("AchievementsAPI/CompleteAchievement", "open_backpack")
+    task.wait(0.5)
+    local uniques = {}
+    for _, p in ipairs(pets) do uniques[p.unique] = true end
+    setStatus(("Recycling %d pet(s)"):format(#pets))
+    local ok, err = invoke("HousingAPI/ActivateInteriorFurniture", RECYCLER_FURNITURE, "UseBlock", { uniques = uniques }, LP.Character)
+    if not ok then log("recycle failed: " .. tostring(err)) return end
+    log(("recycled %d pet(s)"):format(#pets))
+    task.wait(3)
+    if self:collectTickets() then task.wait(1) self:collectTickets() end
+end
+------------------------------------------------------------------------------------------------
 -- COCOON WINDOW (from AR15) — each button switches one paw setting
 ------------------------------------------------------------------------------------------------
 local cocoon = {}
@@ -5244,9 +5375,8 @@ local BUTTONS = {
     { "TASK FLOOR",  MODE_COLORS.crystal, "TaskFloor", function() if Floor and Booted.ready then task.spawn(function() Floor:apply() end) end end },
     { "BUY FOOD",    MODE_COLORS.recycle, "AutoBuyFood" },
     { "HIDE PLAYERS", MODE_COLORS.gift,   "HidePlayers" },
-    { "NO POPUPS",   MODE_COLORS.gift,    "NoPopups", function() if Booted.ready then pcall(function() Popups:apply() end) end end },
+    { "RECYCLE",     MODE_COLORS.recycle, "Recycle" },
     { "LICENSE",     MODE_COLORS.req,     nil, function() task.spawn(function() License:get() end) end },
-    { "ANTI-AFK",    MODE_COLORS.req,     "AntiAFK", function(v) if Floor then pcall(function() Floor:antiAfk(v) end) end end },
 }
 
 local function cocoonMain()
@@ -5334,8 +5464,9 @@ end
 ------------------------------------------------------------------------------------------------
 -- BOOT + LOOPS (paw's, without the Rayfield window, settings file, history and webhook)
 ------------------------------------------------------------------------------------------------
--- COCOON started FARM and BABY NEEDS on at load; the rest keeps paw's defaults
-C.PetFarm, C.BabyFarm = true, true
+-- on at load: FARM, BABY NEEDS, PET PEN, RECYCLE; anti-AFK and popup clearing always on (no buttons)
+C.PetFarm, C.BabyFarm, C.AutoPen, C.Recycle = true, true, true, true
+C.AntiAFK, C.NoPopups = true, true
 
 _G.__PawifyPetFarm = {
     C=C, S=S, G=G, Farm=Farm, Shop=Shop, Eggs=Eggs, Floor=Floor,
@@ -5440,6 +5571,7 @@ task.spawn(function()
             guarded("neon", 60, function() Neon:tick() end)
             guarded("pet pen", 25, function() Farm.Pen:tick() end)
             if C.ReleaseAuto then guarded("release", 60, function() Release:tick() end) end
+            guarded("recycle", 90, function() Recycle:tick() end)
             guarded("tickets", 15, function() Release:collect() end)
             if C.PayAuto then guarded("pay", 200, function() Pay:tick() end) end
         end)
