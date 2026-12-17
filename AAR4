@@ -659,10 +659,28 @@ local function remote(name)
     if not r then log("missing remote " .. name) end
     return r
 end
+-- PAW_AR15GUI: works for both remote kinds (FireServer on a RemoteFunction used to fail silently).
+-- fire() never waits; callRemote() waits for a RemoteFunction's answer at most `timeout` s.
 local function fire(name, ...)
     local r = remote(name)
     if not r then return false end
+    if r:IsA("RemoteFunction") then
+        local args = table.pack(...)
+        task.spawn(function() pcall(function() r:InvokeServer(table.unpack(args, 1, args.n)) end) end)
+        return true
+    end
     return pcall(r.FireServer, r, ...)
+end
+local function callRemote(name, timeout, ...)
+    local r = remote(name)
+    if not r then return false, "missing remote" end
+    if not r:IsA("RemoteFunction") then return pcall(r.FireServer, r, ...) end
+    local args, res = table.pack(...), nil
+    task.spawn(function() res = table.pack(pcall(function() return r:InvokeServer(table.unpack(args, 1, args.n)) end)) end)
+    local t = 0
+    while not res and t < (timeout or 10) do t += task.wait(0.1) end
+    if not res then return false, "no answer in " .. tostring(timeout or 10) .. " s" end
+    return table.unpack(res, 1, res.n)
 end
 local function invoke(name, ...)
     local r = remote(name)
@@ -2175,7 +2193,7 @@ end
 -- 1) read the 3 cards (paw's way) and send ONE pick on the best card, after a 3 s quiet gap,
 --    twice at most; 2) if the cards can't be read or the pick isn't taken, AR15's fallback:
 --    every kind of the pet's mystery pool (easiest first), on cards 1-3, one call every 2.5 s,
---    until the mystery is gone (about 80 s at most).
+--    until the mystery is gone (45 s at most, never past the job's time limit).
 local lastMysterySend = 0
 local function mysteryQuiet()
     local wait = 3 - (os.clock() - lastMysterySend)
@@ -2232,7 +2250,7 @@ local function doMystery(subject, prefer)
         for _ = 1, 2 do
             mysteryQuiet()
             lastMysterySend = os.clock()
-            fire("AilmentsAPI/ChooseMysteryAilment", subject.unique, key, bestI, slots[bestI])
+            callRemote("AilmentsAPI/ChooseMysteryAilment", 3, subject.unique, key, bestI, slots[bestI])
             if mysteryGone(subject, 5) then
                 log("mystery -> " .. tostring(slots[bestI]))
                 return true
@@ -2246,7 +2264,8 @@ local function doMystery(subject, prefer)
     local kinds = mysteryPool(subject)
     if #kinds == 0 then kinds = table.clone(ORDER) end
     table.sort(kinds, function(a, b) return rank(a) < rank(b) end)
-    local deadline = os.clock() + 80
+    -- never past the job's own limit (runJob's S.jobEnd), so the farm moves on instead of being cut
+    local deadline = math.min(os.clock() + 45, (S.jobEnd or math.huge) - 5)
     mysteryQuiet()
     while os.clock() < deadline do
         for _, kind in ipairs(kinds) do
@@ -2255,7 +2274,7 @@ local function doMystery(subject, prefer)
                     if not hasNeed(subject, "mystery") then log("mystery -> " .. kind) return true end
                     if os.clock() >= deadline then return false end
                     lastMysterySend = os.clock()
-                    fire("AilmentsAPI/ChooseMysteryAilment", subject.unique, "mystery", slot, kind)
+                    callRemote("AilmentsAPI/ChooseMysteryAilment", 2, subject.unique, "mystery", slot, kind)
                     if mysteryGone(subject, 2.5) then log("mystery -> " .. kind .. " (card " .. slot .. ")") return true end
                 end
             end
@@ -5184,7 +5203,7 @@ local TARGET_NEON_PETS_FOR_RECYCLE = { "basic_egg_2022_ant", "basic_egg_2022_mou
 local RECYCLE_MIN_PETS = 4
 local RECYCLER_FURNITURE = "f-3"          -- the Nursery's Pet Recycler (AR15's id)
 
-local Recycle = { at = 0 }
+local Recycle = { at = 0, pauseUntil = 0 }
 local recycleKinds, recycleNeonKinds = {}, {}
 for _, k in ipairs(TARGET_PETS_FOR_RECYCLE) do recycleKinds[k] = true end
 for _, k in ipairs(TARGET_NEON_PETS_FOR_RECYCLE) do recycleNeonKinds[k] = true end
@@ -5208,19 +5227,22 @@ function Recycle:candidates()
 end
 
 function Recycle:collectTickets()
-    local ok = invoke("PetRecyclerAPI/TicketsCollected")
-    return ok
+    return (callRemote("PetRecyclerAPI/TicketsCollected", 10))
 end
 
 function Recycle:tick()
-    if not C.Recycle or os.clock() - self.at < 30 then return end
+    if not C.Recycle or os.clock() - self.at < 30 or os.clock() < self.pauseUntil then return end
     self.at = os.clock()
     local pets = self:candidates()
     if #pets < RECYCLE_MIN_PETS then
         setStatus(("Recycle: %d/%d pets to recycle"):format(#pets, RECYCLE_MIN_PETS))
         return
     end
-    if not goTo("Nursery") then log("recycle: couldn't reach the Nursery") return end
+    if not goTo("Nursery") then
+        self.pauseUntil = os.clock() + 300
+        log("recycle: couldn't reach the Nursery (paused 5 min)")
+        return
+    end
     fire("AchievementsAPI/CompleteAchievement", "visit_the_pet_releaser")
     task.wait(0.5)
     fire("AchievementsAPI/CompleteAchievement", "open_backpack")
@@ -5228,10 +5250,17 @@ function Recycle:tick()
     local uniques = {}
     for _, p in ipairs(pets) do uniques[p.unique] = true end
     setStatus(("Recycling %d pet(s)"):format(#pets))
-    local ok, err = invoke("HousingAPI/ActivateInteriorFurniture", RECYCLER_FURNITURE, "UseBlock", { uniques = uniques }, LP.Character)
-    if not ok then log("recycle failed: " .. tostring(err)) return end
-    log(("recycled %d pet(s)"):format(#pets))
+    local ok, err = callRemote("HousingAPI/ActivateInteriorFurniture", 15, RECYCLER_FURNITURE, "UseBlock", { uniques = uniques }, LP.Character)
     task.wait(3)
+    local left = 0
+    for _, p in ipairs(pets) do if petByUnique(p.unique) then left += 1 end end
+    if not ok or left == #pets then
+        -- nothing left the inventory: don't drag the farm to the Nursery every 30 s
+        self.pauseUntil = os.clock() + 600
+        log("recycle didn't take the pets (" .. tostring(ok and "no change" or err) .. ") - paused 10 min")
+        return
+    end
+    log(("recycled %d pet(s)"):format(#pets - left))
     if self:collectTickets() then task.wait(1) self:collectTickets() end
 end
 ------------------------------------------------------------------------------------------------
