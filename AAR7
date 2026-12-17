@@ -2002,6 +2002,11 @@ local function cheapestShopFood(need, who)
             if not best or e.cost < bestCost then best, bestCost = id, e.cost end
         end
     end
+    -- PAW_AR15GUI: nothing in the shop list -> what AR15 bought (water / hotdog)
+    if not best then
+        local fb = ({ thirsty = "water", hungry = "hotdog" })[need]
+        if fb and not refusedFood[fb] then best = fb end
+    end
     return best
 end
 
@@ -2052,31 +2057,53 @@ local function inInventory(cat, unique)
     return d and d.inventory[cat] and d.inventory[cat][unique] ~= nil
 end
 
+-- PAW_AR15GUI: the baby eats / drinks the way AR15's farm did (it worked there): hold the item,
+-- START 1.5 s, END, then up to 3 s for the need to clear or the item's uses to go down before
+-- the next sip (paw re-sent START every 1.7 s, which could restart the sip before it counted).
+-- Every call has a time limit, so a remote that never answers can't hang the farm.
+local function usesLeft(unique)
+    local d = me()
+    local it = d and d.inventory.food and d.inventory.food[unique]
+    if not it then return nil end
+    return tonumber(it.uses_left or (it.properties and it.properties.uses_left)) or 1
+end
 local function babyEat(need)
     for _ = 1, 4 do
         if not hasNeed(BABY, need) then return true end
         local item = getFood(need, "baby", BABY)
         if not item then
-            if not C.AutoBuyFood and not S.toldNoFood then
+            if not S.toldNoFood then
                 S.toldNoFood = true
-                log(("baby %s: nothing to give and \"Auto buy food when out\" is off (Settings) — turn it on"):format(need))
-                notify("Out of food", "The baby needs food / drink and \"Auto buy food when out\" is off (Settings).")
+                log(("baby %s: no %s in your backpack%s"):format(need, need == "thirsty" and "drink" or "food",
+                    C.AutoBuyFood and " and buying one failed" or " - turn BUY FOOD on"))
             end
             return false
         end
         setStatus("Baby " .. need .. ": " .. item.id)
-        invoke("ToolAPI/Equip", item.unique, {})
-        task.wait(0.6)
-        for _ = 1, 10 do
-            invoke("ToolAPI/ServerUseTool", item.unique, "START")
-            task.wait(1.2)
-            invoke("ToolAPI/ServerUseTool", item.unique, "END")
-            task.wait(0.5)
-            if not hasNeed(BABY, need) then
-                if inInventory("food", item.unique) then invoke("ToolAPI/Unequip", item.unique) end
-                return true
+        callRemote("ToolAPI/Equip", 5, item.unique, {})
+        task.wait(0.5)
+        for _ = 1, 12 do
+            if not hasNeed(BABY, need) then break end
+            local before = usesLeft(item.unique)
+            if before == nil then break end                    -- used up: next item
+            callRemote("ToolAPI/ServerUseTool", 5, item.unique, "START")
+            task.wait(1.5)
+            callRemote("ToolAPI/ServerUseTool", 5, item.unique, "END")
+            local t = 0
+            while t < 3 do
+                if not hasNeed(BABY, need) then break end
+                local now = usesLeft(item.unique)
+                if now == nil or now < before then break end
+                t += task.wait(0.2)
             end
-            if not inInventory("food", item.unique) then break end   -- used up, next item
+            task.wait(0.3)
+        end
+        if usesLeft(item.unique) ~= nil then callRemote("ToolAPI/Unequip", 5, item.unique) end
+        local t = 0
+        while hasNeed(BABY, need) and t < 3 do t += task.wait(0.25) end
+        if not hasNeed(BABY, need) then
+            log("baby " .. need .. " done with " .. item.id)
+            return true
         end
     end
     return not hasNeed(BABY, need)
@@ -5206,11 +5233,44 @@ function Farm:pickFor(i, blockedSet)
     end
     return best
 end
+local startPenFiller, startPetRecycler      -- AR15 loops (inside a do block: chunk local limit)
+do
 ------------------------------------------------------------------------------------------------
--- RECYCLE (AR15's Pet Recycler on paw's helpers): the listed kinds — and NEON ant / mouse —
--- go into the Nursery's Pet Recycler once RECYCLE_MIN_PETS are there, then tickets are
--- collected. Never a farm pet, an equipped pet, a pen pet, a locked pet or a mega.
+-- AR15 PET PEN + PET RECYCLER (copied from AR15.txt; small changes marked "PAW_AR15GUI")
 ------------------------------------------------------------------------------------------------
+local player = LP
+local ReplicatedStorage = RS
+local function say(text, tone) log(tostring(text)) end      -- AR15 status/log -> the COCOON log lines
+local function setGoal(text) S.penGoal = text end
+local CrystalMode = false                                    -- AR15's CRYSTAL button is not in this window
+
+-- Pet Pen config (PetFarm-style logic)
+local PEN_SLOTS = 4
+local PEN_RECYCLER_EGG = "pet_recycler_2025_basic_egg"
+local PEN_TICKET_KEY = "pet_recycler_tickets_2026"
+local PEN_TICKET_RESERVE = 0            -- don't spend below this many tickets
+local PEN_CRACKED_EGG = "cracked_egg"
+local PEN_CRACKED_PRICE = 350
+local PEN_KEEP_BUCKS = 0                -- don't drop Bucks below this when buying cracked eggs
+local PEN_USE_RECYCLER_FIRST = true     -- buy recycler egg with tickets before cracked egg
+local PEN_CYCLE_SECONDS = 60           -- how often the pen cycle runs
+local PEN_COMMIT_FIRST = true          -- commit progression before each cycle
+
+-- Pets/eggs allowed in the pen, in priority order (list order = use order).
+-- pet_recycler_2025_basic_egg is FIRST: if any are already in inventory,
+-- they get used before anything else, and before any purchase.
+local PEN_PRIORITY_EGGS = {
+    "pet_recycler_2025_basic_egg",
+    "basic_egg_2022_ant",
+    "basic_egg_2022_mouse",
+    "sugarfest_2026_jiggly_jerboa",
+    "sugarfest_2026_cocoadile",
+    "egg_teaser_2026_dire_wolf",
+    "inspector_shepherd_2026_magpie",
+    "cracked_egg",
+    "starter_egg",
+}
+
 local TARGET_PETS_FOR_RECYCLE = {
     "basic_egg_2022_camel", "basic_egg_2022_robot", "basic_egg_2022_corgi",
     "basic_egg_2022_poodle", "basic_egg_2022_donkey", "basic_egg_2022_zebra",
@@ -5221,69 +5281,580 @@ local TARGET_PETS_FOR_RECYCLE = {
     "fajrytale_egg_2026_granny_wolf", "cat_cafe_2026_pain_au_chat", "winter_2026_teddy_bear_friend",
     "fairytale_egg_2026_clumpty", "sky_ux_2023_grinmoire", "winter_2026_arctic_lemming",
 }
-local TARGET_NEON_PETS_FOR_RECYCLE = { "basic_egg_2022_ant", "basic_egg_2022_mouse" }  -- only when NEON
+-- These are recycled ONLY when NEON (non-neon ant/mouse are kept for the pen
+-- and for neon fusion). Neons sitting in the pet pen are never recycled.
+local TARGET_NEON_PETS_FOR_RECYCLE = {
+    "basic_egg_2022_ant", "basic_egg_2022_mouse",
+}
 local RECYCLE_MIN_PETS = 4
-local RECYCLER_FURNITURE = "f-3"          -- the Nursery's Pet Recycler (AR15's id)
 
-local Recycle = { at = 0, pauseUntil = 0 }
-local recycleKinds, recycleNeonKinds = {}, {}
-for _, k in ipairs(TARGET_PETS_FOR_RECYCLE) do recycleKinds[k] = true end
-for _, k in ipairs(TARGET_NEON_PETS_FOR_RECYCLE) do recycleNeonKinds[k] = true end
+-- Crystal config
+local CRYSTAL_EGG = "pet_recycler_2025_crystal_egg"
+local CRYSTAL_PRICE = 4000              -- tickets per crystal egg
+local CRYSTAL_MIN_PETS = 18            -- recycle only once this many recycle pets exist
+local CRYSTAL_PEN_FALLBACK = { "basic_egg_2022_ant", "basic_egg_2022_mouse" } -- pen fill when no Bucks for cracked egg
+local crystalFallbackSet = {}
+for _, v in ipairs(CRYSTAL_PEN_FALLBACK) do crystalFallbackSet[v] = true end
+local CRYSTAL_MAX_BUYS = 20            -- safety cap on crystal eggs bought per cycle
 
-function Recycle:candidates()
-    local keep = {}
-    for _, u in ipairs(equippedPets()) do keep[u] = true end
-    for _, u in ipairs(Farm:uniques()) do keep[u] = true end
-    local d = me()
-    local pen = d and d.idle_progression_manager and d.idle_progression_manager.active_pets
-    for u in pairs(pen or {}) do keep[u] = true end
-    local out = {}
-    for _, p in ipairs(allPets()) do
-        local id = string.lower(tostring(p.id))
-        if not keep[p.unique] and not p.mega and not isLocked(p.item)
-           and (recycleKinds[id] or (p.neon and recycleNeonKinds[id])) then
-            out[#out + 1] = p
+local function getPlayerData()
+    local ok, clientData = pcall(function()
+        return require(ReplicatedStorage.ClientModules.Core.ClientData)
+    end)
+    if not ok then
+        return nil
+    end
+    local ok2, data = pcall(function() return clientData.get_data() end)
+    if not ok2 then
+        return nil
+    end
+    return data and data[player.Name] or nil
+end
+
+local function waitUntil(predicate, seconds)
+    local deadline = os.clock() + seconds
+    while os.clock() < deadline do
+        local ok, result = pcall(predicate)
+        if ok and result then
+            return true
+        end
+        task.wait(0.1)
+    end
+    return false
+end
+
+local function itemsOf(category, wanted)
+    local data = getPlayerData()
+    local inventory = data and type(data.inventory) == "table" and data.inventory or {}
+    local items = type(inventory[category]) == "table" and inventory[category] or {}
+    local list = {}
+    for key, item in pairs(items) do
+        if type(item) == "table" and item.id then
+            local id = tostring(item.id)
+            if wanted == nil or (type(wanted) == "function" and wanted(id)) or (type(wanted) == "table" and wanted[id]) then
+                table.insert(list, { unique = tostring(item.unique or key), id = id, properties = item.properties })
+            end
         end
     end
-    return out
+    table.sort(list, function(a, b) return a.unique < b.unique end)
+    return list
 end
 
-function Recycle:collectTickets()
-    return (callRemote("PetRecyclerAPI/TicketsCollected", 10))
+local function penPets()
+    local data = getPlayerData()
+    local pen = data and data.idle_progression_manager
+    local set, count = {}, 0
+    for unique in pairs(type(pen) == "table" and type(pen.active_pets) == "table" and pen.active_pets or {}) do
+        set[tostring(unique)] = true
+        count += 1
+    end
+    return set, count
 end
 
-function Recycle:tick()
-    if not C.Recycle or os.clock() - self.at < 30 or os.clock() < self.pauseUntil then return end
-    self.at = os.clock()
-    local pets = self:candidates()
-    if #pets < RECYCLE_MIN_PETS then
-        setStatus(("Recycle: %d/%d pets to recycle"):format(#pets, RECYCLE_MIN_PETS))
-        return
+local function money()
+    local data = getPlayerData()
+    return data and tonumber(data.money) or 0
+end
+
+local function penTickets()
+    local data = getPlayerData()
+    return data and tonumber(data[PEN_TICKET_KEY]) or 0
+end
+
+local function canAfford(price)
+    return money() >= price + PEN_KEEP_BUCKS
+end
+
+local function prettyKind(kind)
+    return (string.gsub(tostring(kind or "pet"), "_", " "))
+end
+
+-- ================= PET RECYCLER =================
+local function keepOut()        -- PAW_AR15GUI: the farm pet and pets you have out are never used up
+    local set = {}
+    for _, u in ipairs(Farm:uniques()) do set[u] = true end
+    for _, u in ipairs(equippedPets()) do set[u] = true end
+    return set
+end
+local function findPetsToRecycle()
+    local toRecycle = {}
+    local data = getPlayerData()
+    local inPen = penPets()
+    local keep = keepOut()
+    if data and data.inventory and data.inventory.pets then
+        for petUniqueId, petData in pairs(data.inventory.pets) do
+            if petData.id and not keep[petUniqueId] then
+                local id = string.lower(petData.id)
+                local matched = false
+                for _, target in ipairs(TARGET_PETS_FOR_RECYCLE) do
+                    if id == target then
+                        table.insert(toRecycle, { uid = petUniqueId, name = petData.id })
+                        matched = true
+                        break
+                    end
+                end
+                -- neon-only targets (neon ant / neon mouse), not mega, not in pen
+                local props = petData.properties or {}
+                if not matched and props.neon and not props.mega_neon
+                    and not (inPen and inPen[petUniqueId]) then
+                    for _, target in ipairs(TARGET_NEON_PETS_FOR_RECYCLE) do
+                        if id == target then
+                            table.insert(toRecycle, { uid = petUniqueId, name = "neon " .. petData.id })
+                            break
+                        end
+                    end
+                end
+            end
+        end
     end
-    if not goTo("Nursery") then
-        self.pauseUntil = os.clock() + 300
-        log("recycle: couldn't reach the Nursery (paused 5 min)")
-        return
+    return toRecycle
+end
+
+local function collectTickets()
+    local ok, result = pcall(function()
+        return ReplicatedStorage:WaitForChild("API"):FindFirstChild("PetRecyclerAPI/TicketsCollected"):InvokeServer()
+    end)
+    if not ok then
+        say("Ticket collection failed: " .. tostring(result), "bad")
+        return false
     end
-    fire("AchievementsAPI/CompleteAchievement", "visit_the_pet_releaser")
+    say("Tickets collected via PetRecyclerAPI", "ok")
+    return true
+end
+
+local function recyclePets(pets)
+    local character = player.Character
+    if not character then
+        say("No character found", "bad")
+        return false
+    end
+
+    local ok, why = goTo("Nursery")
+    if not ok then
+        say("Could not reach the Nursery: " .. tostring(why), "bad")
+        return false
+    end
+
+    pcall(function()
+        ReplicatedStorage:WaitForChild("API"):FindFirstChild("AchievementsAPI/CompleteAchievement"):FireServer("visit_the_pet_releaser")
+    end)
     task.wait(0.5)
-    fire("AchievementsAPI/CompleteAchievement", "open_backpack")
+    pcall(function()
+        ReplicatedStorage:WaitForChild("API"):FindFirstChild("AchievementsAPI/CompleteAchievement"):FireServer("open_backpack")
+    end)
     task.wait(0.5)
+
     local uniques = {}
-    for _, p in ipairs(pets) do uniques[p.unique] = true end
-    setStatus(("Recycling %d pet(s)"):format(#pets))
-    local ok, err = callRemote("HousingAPI/ActivateInteriorFurniture", 15, RECYCLER_FURNITURE, "UseBlock", { uniques = uniques }, LP.Character)
-    task.wait(3)
-    local left = 0
-    for _, p in ipairs(pets) do if petByUnique(p.unique) then left += 1 end end
-    if not ok or left == #pets then
-        -- nothing left the inventory: don't drag the farm to the Nursery every 30 s
-        self.pauseUntil = os.clock() + 600
-        log("recycle didn't take the pets (" .. tostring(ok and "no change" or err) .. ") - paused 10 min")
-        return
+    for _, pet in ipairs(pets) do
+        uniques[pet.uid] = true
     end
-    log(("recycled %d pet(s)"):format(#pets - left))
-    if self:collectTickets() then task.wait(1) self:collectTickets() end
+
+    local recycleOk, result = pcall(function()
+        return ReplicatedStorage:WaitForChild("API"):FindFirstChild("HousingAPI/ActivateInteriorFurniture"):InvokeServer(
+            "f-3", "UseBlock", { uniques = uniques }, character)
+    end)
+    if not recycleOk then
+        say("Recycle failed: " .. tostring(result), "bad")
+        return false
+    end
+
+    say("Recycled " .. #pets .. " pets. Collecting tickets...", "ok")
+    task.wait(3)
+    if collectTickets() then
+        task.wait(1)
+        collectTickets()
+    end
+    return true
+end
+
+startPetRecycler = function()
+    while C.Recycle do
+        local pets = findPetsToRecycle()
+        if #pets < RECYCLE_MIN_PETS then
+            say(#pets .. "/" .. RECYCLE_MIN_PETS .. " recycle pets found. Waiting 30 s...", "warn")
+            task.wait(30)
+            continue
+        end
+        local recycled = false
+        Lock:run(function() recycled = recyclePets(pets) end)   -- PAW_AR15GUI
+        if not recycled then
+            say("Retrying recycle in 10 s...", "warn")
+            task.wait(10)
+        else
+            task.wait(5)
+        end
+    end
+end
+
+-- ================= NEON FUSER =================
+local function doNeonFusion()
+    local data = getPlayerData()
+    if not data or not data.inventory or not data.inventory.pets then
+        say("No pet data available", "bad")
+        return 0
+    end
+
+    local fullGrownPets = {}
+    local keep = keepOut()
+    for id, pet in pairs(data.inventory.pets) do
+        if keep[id] then continue end
+        local isNeon = pet.properties and pet.properties.neon or false
+        local isMega = pet.properties and pet.properties.mega or false
+        local age = pet.properties and pet.properties.age or 0
+        local petName = pet.id
+        if petName and not isNeon and not isMega and age == 6 then
+            fullGrownPets[petName] = fullGrownPets[petName] or {}
+            table.insert(fullGrownPets[petName], id)
+        end
+    end
+
+    local fused = 0
+    for petType, petList in pairs(fullGrownPets) do
+        while #petList >= 4 do
+            local fusionSet = {}
+            for i = 1, 4 do
+                table.insert(fusionSet, petList[1])
+                table.remove(petList, 1)
+            end
+            say("Fusing 4 Full Grown " .. petType .. " into NEON...")
+            local success, err = pcall(function()
+                local neonAPI = ReplicatedStorage.API:FindFirstChild("PetAPI/DoNeonFusion")
+                if neonAPI then
+                    return neonAPI:InvokeServer(fusionSet)
+                end
+                local altAPI = ReplicatedStorage.API:FindFirstChild("PetAPI/NeonFusion")
+                    or ReplicatedStorage.API:FindFirstChild("PetAPI/FuseNeon")
+                    or ReplicatedStorage.API:FindFirstChild("NeonAPI/Fuse")
+                if altAPI then
+                    return altAPI:InvokeServer(fusionSet)
+                end
+                error("neon fusion API not found")
+            end)
+            if success and err ~= nil then
+                say("Created NEON " .. petType .. "!", "ok")
+                fused += 1
+                task.wait(3)
+            else
+                say("Fusion failed for " .. petType .. ": " .. tostring(err), "bad")
+                for _, id in ipairs(fusionSet) do
+                    table.insert(petList, id)
+                end
+                break
+            end
+        end
+    end
+    return fused
+end
+
+-- PET PEN SYSTEM (PetFarm-style: neon fusion, purge trash,
+-- remove age-6 pets, refill priority:
+--   1. NEON pets under age 6
+--   2. inventory recycler eggs FIRST, then other priority pets/eggs
+--   3. buy recycler egg with TICKETS, else cracked egg with Bucks
+-- Empty slots are ALWAYS filled.)
+-- ==================================================================
+local penPrioritySet = {}
+for _, v in ipairs(PEN_PRIORITY_EGGS) do penPrioritySet[string.lower(v)] = true end
+
+local function penSnapshot()
+    local data = getPlayerData()
+    if not data or not data.idle_progression_manager or not data.idle_progression_manager.active_pets then
+        return {}
+    end
+    local snapshot = {}
+    for uniqueId, _ in pairs(data.idle_progression_manager.active_pets) do
+        local pet = data.inventory and data.inventory.pets and data.inventory.pets[uniqueId]
+        if pet then
+            table.insert(snapshot, {
+                unique_id = uniqueId,
+                name = pet.id,
+                age = pet.properties and pet.properties.age or 0,
+                neon = pet.properties and pet.properties.neon or false,
+            })
+        end
+    end
+    return snapshot
+end
+
+local function penAddPet(uniqueId)
+    if keepOut()[uniqueId] then return false end   -- PAW_AR15GUI
+    local ok = pcall(function()
+        ReplicatedStorage:WaitForChild("API"):WaitForChild("IdleProgressionAPI/AddPet"):FireServer(uniqueId)
+    end)
+    return ok
+end
+
+local function penRemovePet(uniqueId)
+    local ok = pcall(function()
+        ReplicatedStorage:WaitForChild("API"):WaitForChild("IdleProgressionAPI/RemovePet"):FireServer(uniqueId)
+    end)
+    return ok
+end
+
+-- Remove everything from the pen that isn't a NEON or a priority pet
+local function penPurgeTrash()
+    local data = getPlayerData()
+    if not data or not data.idle_progression_manager or not data.idle_progression_manager.active_pets then
+        return 0
+    end
+    local removed = 0
+    local activePets = data.idle_progression_manager.active_pets
+
+    -- CRYSTAL on: how many cracked eggs could replace ant/mouse right now?
+    -- = spare cracked eggs in inventory + how many we can afford with Bucks
+    local swapBudget = 0
+    if CrystalMode then
+        for uniqueId, petData in pairs(data.inventory and data.inventory.pets or {}) do
+            local age = petData.properties and petData.properties.age or 0
+            if string.lower(petData.id or "") == PEN_CRACKED_EGG and age < 6 and not activePets[uniqueId] then
+                swapBudget += 1
+            end
+        end
+        swapBudget += math.max(0, math.floor((money() - PEN_KEEP_BUCKS) / PEN_CRACKED_PRICE))
+    end
+
+    for uniqueId, _ in pairs(activePets) do
+        local pet = data.inventory and data.inventory.pets and data.inventory.pets[uniqueId]
+        if pet and pet.id and pet.properties then
+            local isNeon = pet.properties.neon or false
+            local cleanName = string.lower(pet.id)
+            local isTrash
+            if CrystalMode then
+                -- CRYSTAL on: pen holds cracked eggs; ant/mouse are only a
+                -- fallback and get swapped out once a cracked egg is available
+                if cleanName == PEN_CRACKED_EGG then
+                    isTrash = false
+                elseif crystalFallbackSet[cleanName] and swapBudget <= 0 then
+                    isTrash = false
+                else
+                    isTrash = true
+                    if crystalFallbackSet[cleanName] then
+                        swapBudget -= 1
+                    end
+                end
+            else
+                isTrash = not isNeon and not penPrioritySet[cleanName]
+            end
+            if isTrash then
+                say("Purging from pen: " .. prettyKind(pet.id), "info")
+                penRemovePet(uniqueId)
+                removed += 1
+                task.wait(0.7)
+            end
+        end
+    end
+    return removed
+end
+
+-- Buy one egg: recycler egg ONLY if we have tickets, else cracked egg with Bucks
+local function penBuyOneEgg()
+    local tickets = penTickets()
+
+    -- 1) recycler egg with tickets (only if tickets above reserve)
+    -- (skipped while CRYSTAL is on: tickets are saved for crystal eggs)
+    if PEN_USE_RECYCLER_FIRST and not CrystalMode and tickets > PEN_TICKET_RESERVE then
+        say("Buying a recycler egg with tickets (" .. tickets .. " left)", "info")
+        local before = #itemsOf("pets", nil)
+        pcall(function()
+            ReplicatedStorage:WaitForChild("API"):FindFirstChild("ShopAPI/BuyItem"):InvokeServer(
+                "pets", PEN_RECYCLER_EGG, { buy_count = 1 })
+        end)
+        if waitUntil(function() return #itemsOf("pets", nil) > before end, 8) then
+            return PEN_RECYCLER_EGG
+        end
+        pcall(function()
+            ReplicatedStorage:WaitForChild("API"):FindFirstChild("RecyclerAPI/BuyEgg"):InvokeServer(
+                PEN_RECYCLER_EGG, { buy_count = 1 })
+        end)
+        if waitUntil(function() return #itemsOf("pets", nil) > before end, 5) then
+            return PEN_RECYCLER_EGG
+        end
+        say("Recycler purchase failed, falling back to cracked egg", "warn")
+    end
+
+    -- 2) no tickets (or recycler failed): cracked egg with Bucks
+    if canAfford(PEN_CRACKED_PRICE) then
+        say("Buying a Cracked Egg (" .. PEN_CRACKED_PRICE .. " Bucks)", "info")
+        local before = #itemsOf("pets", nil)
+        pcall(function()
+            ReplicatedStorage:WaitForChild("API"):FindFirstChild("ShopAPI/BuyItem"):InvokeServer(
+                "pets", PEN_CRACKED_EGG, { buy_count = 1 })
+        end)
+        if waitUntil(function() return #itemsOf("pets", nil) > before end, 8) then
+            return PEN_CRACKED_EGG
+        end
+        return nil
+    end
+
+    return nil
+end
+
+-- Fill empty pen slots: 1) NEON pets under age 6,
+-- 2) inventory priority pets/eggs (recycler egg first, list order),
+-- 3) ALWAYS buy eggs (tickets -> recycler egg, else Bucks -> cracked egg)
+local function penAddPriorityPets(snapshot)
+    local data = getPlayerData()
+    if not data or not data.inventory or not data.inventory.pets then
+        return 0
+    end
+    local slotsOpen = PEN_SLOTS - #snapshot
+    if slotsOpen <= 0 then
+        return 0
+    end
+
+    local inPen = {}
+    for _, pet in ipairs(snapshot) do
+        inPen[pet.unique_id] = true
+    end
+
+    local added = 0
+    local addedSet = {}
+
+    -- CRYSTAL on: skip neons and the priority list, use ONLY cracked eggs
+    -- (inventory cracked eggs first, then buy cracked eggs with Bucks)
+    local crystalOnly = CrystalMode
+
+    -- Priority 1: NEON pets (must be under age 6)
+    for uniqueId, petData in pairs(data.inventory.pets) do
+        local petAge = petData.properties and petData.properties.age or 0
+        if not crystalOnly and petData.properties and petData.properties.neon and petAge < 6
+            and not inPen[uniqueId] and added < slotsOpen and not addedSet[uniqueId] then
+            penAddPet(uniqueId)
+            say("Added NEON to pen: " .. prettyKind(petData.id) .. " (Age " .. petAge .. ")", "ok")
+            added += 1
+            addedSet[uniqueId] = true
+            inPen[uniqueId] = true
+            task.wait(0.6)
+        end
+    end
+
+    -- Priority 2: exact priority pet/egg match in list order
+    -- (pet_recycler_2025_basic_egg is FIRST in the list, so inventory
+    --  recycler eggs are always used before any other priority pet)
+    for _, eggName in ipairs(crystalOnly and { PEN_CRACKED_EGG } or PEN_PRIORITY_EGGS) do
+        for uniqueId, petData in pairs(data.inventory.pets) do
+            local petAge = petData.properties and petData.properties.age or 0
+            if string.lower(petData.id or "") == string.lower(eggName) and petAge < 6
+                and not inPen[uniqueId] and added < slotsOpen and not addedSet[uniqueId] then
+                penAddPet(uniqueId)
+                say("Added PRIORITY to pen: " .. prettyKind(petData.id) .. " (Age " .. petAge .. ")", "ok")
+                added += 1
+                addedSet[uniqueId] = true
+                inPen[uniqueId] = true
+                task.wait(0.6)
+            end
+        end
+    end
+
+    -- Priority 3: ALWAYS auto-buy eggs to fill remaining empty slots
+    while added < slotsOpen and C.PenAR15 do
+        local eggKind = penBuyOneEgg()
+        if not eggKind then
+            say("No tickets and not enough Bucks (" .. money() .. ") - can't buy more eggs", "warn")
+            break
+        end
+
+        task.wait(3) -- wait for server to replicate the purchase
+        local newData = getPlayerData()
+        if not (newData and newData.inventory and newData.inventory.pets) then
+            break
+        end
+
+        local foundEgg = false
+        for uniqueId, petData in pairs(newData.inventory.pets) do
+            local petAge = petData.properties and petData.properties.age or 0
+            if string.lower(petData.id or "") == string.lower(eggKind) and petAge < 6
+                and not inPen[uniqueId] and not addedSet[uniqueId] then
+                penAddPet(uniqueId)
+                say("Added PURCHASED " .. prettyKind(eggKind) .. " to pen", "ok")
+                added += 1
+                addedSet[uniqueId] = true
+                inPen[uniqueId] = true
+                foundEgg = true
+                task.wait(0.6)
+                break
+            end
+        end
+        if not foundEgg then
+            say("Bought egg but couldn't find it in inventory - stopping auto-buy", "warn")
+            break
+        end
+    end
+
+    -- Priority 4 (CRYSTAL only): not enough Bucks for cracked eggs and slots
+    -- still empty -> fill them with ant / mouse from inventory
+    if crystalOnly and added < slotsOpen and C.PenAR15 then
+        local fbData = getPlayerData()
+        local fbPets = fbData and fbData.inventory and fbData.inventory.pets or {}
+        for _, eggName in ipairs(CRYSTAL_PEN_FALLBACK) do
+            for uniqueId, petData in pairs(fbPets) do
+                local petAge = petData.properties and petData.properties.age or 0
+                if string.lower(petData.id or "") == eggName and petAge < 6
+                    and not inPen[uniqueId] and added < slotsOpen and not addedSet[uniqueId] then
+                    penAddPet(uniqueId)
+                    say("No Bucks for cracked egg - added " .. prettyKind(petData.id) .. " to pen", "ok")
+                    added += 1
+                    addedSet[uniqueId] = true
+                    inPen[uniqueId] = true
+                    task.wait(0.6)
+                end
+            end
+        end
+    end
+
+    say("Pen refill: added " .. added .. " pet(s) this cycle", "info")
+    return added
+end
+
+startPenFiller = function()
+    say("Pet Pen started (PetFarm-style cycles)", "ok")
+    while C.PenAR15 do
+        local snapshot = penSnapshot()
+        setGoal(string.format("Pet Pen %d/%d  (tickets %d, bucks %d)",
+            #snapshot, PEN_SLOTS, penTickets(), money()))
+
+        -- 0. Commit progression FIRST to update pet ages locally
+        if PEN_COMMIT_FIRST then
+            pcall(function()
+                ReplicatedStorage.API["IdleProgressionAPI/CommitAllProgression"]:FireServer()
+            end)
+            say("Committed progression to refresh age data", "info")
+            task.wait(3)
+        end
+
+        -- 1. Neon fusion pass (4x age-6 non-neon pets of the same type)
+        local fusions = doNeonFusion()
+        if fusions > 0 then
+            task.wait(5)
+        end
+
+        -- 2. Purge non-priority trash from the pen
+        penPurgeTrash()
+        task.wait(2)
+
+        -- 3. Remove aged (6+) pets from the pen
+        snapshot = penSnapshot()
+        for _, pet in ipairs(snapshot) do
+            if pet.age >= 6 then
+                say("Removing aged pet from pen: " .. prettyKind(pet.name) .. " (Age " .. pet.age .. ")", "info")
+                penRemovePet(pet.unique_id)
+                task.wait(0.7)
+            end
+        end
+
+        -- 4. Refill (inventory recycler eggs first, then tickets->recycler,
+        --    else Bucks->cracked egg, until all slots are full)
+        task.wait(2)
+        snapshot = penSnapshot()
+        penAddPriorityPets(snapshot)
+
+        setGoal(string.format("Pet Pen %d/%d  (tickets %d, bucks %d)",
+            #penSnapshot(), PEN_SLOTS, penTickets(), money()))
+        task.wait(PEN_CYCLE_SECONDS)
+    end
+    say("Pet Pen stopped", "warn")
+end
+
 end
 ------------------------------------------------------------------------------------------------
 -- COCOON WINDOW (from AR15) — each button switches one paw setting
@@ -5413,6 +5984,19 @@ local function cocoonWindow(width, height)
     return frame
 end
 
+-- AR15's PET PEN / RECYCLE loops: one each, started when the game is read and when switched on
+local ar15Running = {}
+local function startAR15Loop(which)
+    if ar15Running[which] or not Booted.ready then return end
+    ar15Running[which] = true
+    task.spawn(function()
+        local fn = which == "pen" and startPenFiller or startPetRecycler
+        local ok, err = pcall(fn)
+        if not ok then log(which .. " error: " .. tostring(err)) end
+        ar15Running[which] = false
+    end)
+end
+
 -- the COCOON buttons, each one a paw switch (C.*) plus what paw's own toggle callback did
 local BUTTONS = {
     { "FARM",        MODE_COLORS.farm,    "PetFarm" },
@@ -5420,13 +6004,13 @@ local BUTTONS = {
     { "HATCH EGGS",  MODE_COLORS.egg,     "HatchEggs" },
     { "BUY EGGS",    MODE_COLORS.egg,     "AutoBuyEggs" },
     { "POTIONS",     MODE_COLORS.potion,  "Potion" },
-    { "PET PEN",     MODE_COLORS.pen,     "AutoPen" },
+    { "PET PEN",     MODE_COLORS.pen,     "PenAR15", function(on) if on then startAR15Loop("pen") end end },
     { "NEON",        MODE_COLORS.neon,    "Neon" },
     { "MEGA",        MODE_COLORS.mega,    "Mega" },
     { "TASK FLOOR",  MODE_COLORS.crystal, "TaskFloor", function() if Floor and Booted.ready then task.spawn(function() Floor:apply() end) end end },
     { "BUY FOOD",    MODE_COLORS.recycle, "AutoBuyFood" },
     { "HIDE PLAYERS", MODE_COLORS.gift,   "HidePlayers" },
-    { "RECYCLE",     MODE_COLORS.recycle, "Recycle" },
+    { "RECYCLE",     MODE_COLORS.recycle, "Recycle", function(on) if on then startAR15Loop("recycle") end end },
     { "LICENSE",     MODE_COLORS.req,     nil, function() task.spawn(function() License:get() end) end },
 }
 
@@ -5516,9 +6100,11 @@ end
 -- BOOT + LOOPS (paw's, without the Rayfield window, settings file, history and webhook)
 ------------------------------------------------------------------------------------------------
 -- on at load: FARM, BABY NEEDS, PET PEN, RECYCLE; anti-AFK and popup clearing always on (no buttons)
-C.PetFarm, C.BabyFarm, C.AutoPen, C.Recycle = true, true, true, true
+C.PetFarm, C.BabyFarm, C.PenAR15, C.Recycle = true, true, true, true
+C.AutoPen, C.PenClaim = false, false   -- paw's own pen is off: PET PEN runs AR15's pen
 C.AntiAFK, C.NoPopups = true, true
 C.PetCount, C.WhenGrown = "1 pet", "Keep farming it (bucks)"   -- one pet, any age (see FARM PET)
+C.AutoBuyFood = true   -- BUY FOOD on at load (AR15 bought water / food when out)
 
 _G.__PawifyPetFarm = {
     C=C, S=S, G=G, Farm=Farm, Shop=Shop, Eggs=Eggs, Floor=Floor,
@@ -5582,6 +6168,8 @@ task.spawn(function()
     task.spawn(function()                     -- the game's trip lock: freed after 45 s held
         while alive() do pcall(Floor.jamWatch) task.wait(1) end
     end)
+    if C.PenAR15 then startAR15Loop("pen") end
+    if C.Recycle then startAR15Loop("recycle") end
     setStatus("Idle")
     log(("ready — %d pets, %d shop items, %d pet slot(s)"):format(#allPets(), #Shop.rows, maxPets()))
     task.spawn(function()
@@ -5623,7 +6211,6 @@ task.spawn(function()
             guarded("neon", 60, function() Neon:tick() end)
             guarded("pet pen", 25, function() Farm.Pen:tick() end)
             if C.ReleaseAuto then guarded("release", 60, function() Release:tick() end) end
-            guarded("recycle", 90, function() Recycle:tick() end)
             guarded("tickets", 15, function() Release:collect() end)
             if C.PayAuto then guarded("pay", 200, function() Pay:tick() end) end
         end)
